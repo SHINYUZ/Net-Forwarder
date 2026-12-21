@@ -310,10 +310,18 @@ owned_listeners_ready() {
     done < <(jq -r '.rules[]|"\(.port) \(.proto)"' "$STATE")
 }
 restart_service() {
-    local status=0
+    local status=0 action services
+    services=$(ubus call service list "{\"name\":\"$APP\"}") || return 1
+    action=$(jq -r --arg app "$APP" '
+        if type!="object" then error("invalid procd service list")
+        elif .[$app]==null then "start"
+        elif (.[$app]|type)=="object" then "restart"
+        else error("invalid procd service entry") end' <<< "$services") || return 1
+    [[ "$action" == start || "$action" == restart ]] || return 1
+    # 没有已注册服务时直接 start，避免首次安装 restart 先 stop 报 Not found。
     # 操作锁(8)始终持有；释放采样锁(9)，允许新守护进程完成启动。
     flock -u 9 || return 1
-    "$SERVICE" restart && wait_service || status=1
+    "$SERVICE" "$action" && wait_service || status=1
     wait_lock 20 9 || return 1
     return "$status"
 }
