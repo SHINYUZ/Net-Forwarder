@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ====================================================
-#  转发脚本 Script v1.7.6 By Shinyuz
+#  转发脚本 Script v1.7.7 By Shinyuz
 #  快捷键: zf
 #  更新内容: 单文件系统分流 + 安装兼容检查 + 保留累计流量
 # ====================================================
@@ -42,7 +42,7 @@ SERVICE=/etc/init.d/realms
 SHORTCUT=/usr/bin/zf
 STATS="$RUN_DIR/traffic.json"
 SAVED_STATS="$CONF_DIR/traffic.json"
-VERSION=1.7.6
+VERSION=1.7.7
 TIMEOUT_BIN=""
 
 error() { printf '错误：%s\n' "$*" >&2; }
@@ -125,7 +125,9 @@ install_dependencies() {
     done
     select_timeout || { error 'coreutils-timeout 的参数或超时退出码不兼容。'; return 1; }
     ss -H -lntup >/dev/null 2>&1 || { error '无法检查本机监听端口。'; return 1; }
-    jq -en '"123"|test("^[0-9]+$")' >/dev/null 2>&1 || { error 'jq 缺少所需的 JSON/正则支持。'; return 1; }
+    # OpenWrt 默认 jq 不含 Oniguruma；仅检查实际使用的 JSON/字符处理能力。
+    jq -e -n '{rules:[1,2]} | (.rules|all(.[];.>0)) and ("a"|explode==[97])' >/dev/null 2>&1 \
+        || { error 'jq 无法执行所需的 JSON 操作。'; return 1; }
     curl --version | grep -Ei '^Protocols:.*[[:space:]]https([[:space:]]|$)' >/dev/null || { error 'curl 不支持 HTTPS。'; return 1; }
     uci -q -X show firewall >/dev/null || { error '无法读取防火墙配置。'; return 1; }
     nft -j list tables >/dev/null 2>&1 || { error '需要可用的 nftables JSON 接口及 NET_ADMIN 权限。'; return 1; }
@@ -178,15 +180,20 @@ claim_namespace() {
 require_owned() { owned_installation || { error '尚未安装，或配置目录归属不匹配。'; return 1; }; }
 validate_state() {
     jq -e '
-        .version==1 and (.wan_zone|type=="string" and test("^[A-Za-z0-9_][A-Za-z0-9_-]*$")) and
+        def ascii_alnum:
+            (.>=48 and .<=57) or (.>=65 and .<=90) or (.>=97 and .<=122);
+        .version==1 and
+        (.wan_zone|type=="string" and (explode|length>0 and
+            (.[0]|ascii_alnum or .==95) and all(.[];ascii_alnum or .==95 or .==45))) and
         (.rules|type=="array") and
         ([.rules[].port]|length == (unique|length)) and
         all(.rules[];
             (.port|type=="number" and floor==. and .>=1 and .<=65535) and
             (.remote_port|type=="number" and floor==. and .>=1 and .<=65535) and
-            (.host|type=="string" and test("^[A-Za-z0-9_.:%-]+$")) and
+            (.host|type=="string" and (explode|length>0 and
+                all(.[];ascii_alnum or .==95 or .==46 or .==58 or .==37 or .==45))) and
             (.proto=="both" or .proto=="tcp" or .proto=="udp") and
-            (.remark|type=="string" and (test("[\\x00-\\x1f\\x7f]")|not)) and
+            (.remark|type=="string" and (explode|all(.[];.>=32 and .!=127))) and
             (.enabled|type=="boolean") and
             (.quota_gib|type=="number" and floor==. and .>=0 and .<=1000000) and
             (.reset_day|type=="number" and floor==. and .>=0 and .<=31) and
@@ -518,8 +525,9 @@ apply_nft_rules() {
     printf 'add rule inet %s output_guard tcp sport @blocked_tcp drop\nadd rule inet %s output_guard udp sport @blocked_udp drop\n' "$TABLE" "$TABLE" >> "$batch"
     # 限速链只属于本独立版；既不修改 root qdisc，也不覆盖 SQM/其他服务的 tc 配置。
     while read -r chain; do
+        [[ "$chain" =~ ^rate_p[0-9]+$ ]] || continue
         printf 'flush chain inet %s %s\ndelete chain inet %s %s\n' "$TABLE" "$chain" "$TABLE" "$chain" >> "$batch"
-    done < <(jq -r '.nftables[]|.chain? // empty|select(.name|test("^rate_p[0-9]+$"))|.name' "$snapshot")
+    done < <(jq -r '.nftables[]|.chain? // empty|.name' "$snapshot")
     while read -r port proto rate; do
         for counter in "rx_p$port" "tx_p$port"; do
             if ! jq -e --arg name "$counter" 'any(.nftables[];.counter?.name==$name)' "$snapshot" >/dev/null; then
@@ -543,11 +551,12 @@ apply_nft_rules() {
     done < <(jq -r '.rules[]|"\(.port) \(.proto) \(.rate_mbps)"' "$state_file")
     # 移除已删除端口的旧计数器，保留其他端口的原始计数。
     while read -r counter; do
+        [[ "$counter" =~ ^(rx|tx)_p[0-9]+$ ]] || continue
         port=${counter#*_p}
         if ! jq -e --argjson port "$port" 'any(.rules[];.port==$port)' "$state_file" >/dev/null; then
             printf 'delete counter inet %s %s\n' "$TABLE" "$counter" >> "$batch"
         fi
-    done < <(jq -r '.nftables[]|.counter? // empty|select(.name|test("^(rx|tx)_p[0-9]+$"))|.name' "$snapshot")
+    done < <(jq -r '.nftables[]|.counter? // empty|.name' "$snapshot")
     nft --check --file "$batch" && nft --file "$batch" || return 1
     rm -f "$RUN_DIR/blocked.signature" || true
     return 0
@@ -3586,7 +3595,7 @@ manage_script_menu() {
 show_menu() {
     check_status
     echo ""
-    echo -e "${GREEN}========= 转发脚本 Script v1.7.6 By Shinyuz =========${PLAIN}"
+    echo -e "${GREEN}========= 转发脚本 Script v1.7.7 By Shinyuz =========${PLAIN}"
     echo ""
     echo -e " realm: ${realm_status}"
     echo ""
