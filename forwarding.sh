@@ -1044,70 +1044,160 @@ Realm 转发管理
 限速为出口按端口的 nftables policing，超额丢包，不覆盖现有 SQM/tc。
 EOF
 }
-interactive_menu() {
-    local choice port host remote_port proto remark old new_port q day rate answer entry
+openwrt_menu_section() {
+    printf '\n\033[0;32m===================================================\033[0m\n\n'
+    printf '\033[0;33m ---- %s ----\033[0m\n\n' "$1"
+}
+openwrt_menu_unavailable() { error '当前系统不支持此功能。'; }
+openwrt_rules_menu() {
+    local choice
     while true; do
-        printf '\n===== Realm 转发管理 =====\n'
-        printf '1. 添加转发  2. 修改转发  3. 删除转发  4. 查看规则/流量\n'
-        printf '5. 配额/重置日/限速  6. 开关端口  7. 重置额度或统计\n'
-        printf '8. 安装/更新 Realm  9. 服务管理  10. 清空自有规则  11. 卸载脚本\n0. 退出\n'
-        read -r -p '选项: ' choice || return 0
+        openwrt_menu_section '管理 realm 规则'
+        printf ' 1. 查看 realm 规则\n\n 2. 删除 realm 规则\n\n 3. 清空所有 realm 规则\n\n 4. 卸载 realm\n\n 0. 返回主菜单\n\n'
+        read -r -p '请输入选项 [0-4]: ' choice || return 0
         case "$choice" in
-            1)
-                read -r -p '本地端口: ' port
-                read -r -p '目标 IP/域名: ' host
-                read -r -p '目标端口: ' remote_port
-                read -r -p '协议 both/tcp/udp [both]: ' proto
-                read -r -p '备注: ' remark
-                dispatch add "$port" "$host" "$remote_port" "${proto:-both}" "$remark" ;;
-            2)
-                operation show_status_locked
-                read -r -p '修改哪个本地端口: ' old
-                entry=$(jq -c --arg p "$old" '.rules[]|select((.port|tostring)==$p)' "$STATE")
-                [[ -n "$entry" ]] || { error '端口不存在。'; continue; }
-                read -r -p "新本地端口 [$old]: " new_port
-                read -r -p "目标主机 [$(jq -r '.host' <<< "$entry")]: " host
-                read -r -p "目标端口 [$(jq -r '.remote_port' <<< "$entry")]: " remote_port
-                read -r -p "协议 [$(jq -r '.proto' <<< "$entry")]: " proto
-                read -r -p "备注 [$(jq -r '.remark' <<< "$entry")]: " remark
-                dispatch edit "$old" "${new_port:-$old}" "${host:-$(jq -r '.host' <<< "$entry")}" \
-                    "${remote_port:-$(jq -r '.remote_port' <<< "$entry")}" "${proto:-$(jq -r '.proto' <<< "$entry")}" "${remark:-$(jq -r '.remark' <<< "$entry")}" ;;
-            3) read -r -p '删除哪个端口: ' port; dispatch delete "$port" ;;
-            4) watch_status ;;
-            5)
-                read -r -p '本地端口: ' port
-                entry=$(jq -c --arg p "$port" '.rules[]|select((.port|tostring)==$p)' "$STATE")
-                [[ -n "$entry" ]] || { error '端口不存在。'; continue; }
-                read -r -p "配额 GiB，0不限 [$(jq -r '.quota_gib' <<< "$entry")]: " q
-                read -r -p "每月重置日，0关闭 [$(jq -r '.reset_day' <<< "$entry")]: " day
-                printf '限速使用 nft 丢弃超额包，不修改 SQM/tc。\n'
-                read -r -p "限速 Mbps，0不限 [$(jq -r '.rate_mbps' <<< "$entry")]: " rate
-                dispatch policy "$port" "${q:-$(jq -r '.quota_gib' <<< "$entry")}" \
-                    "${day:-$(jq -r '.reset_day' <<< "$entry")}" "${rate:-$(jq -r '.rate_mbps' <<< "$entry")}" ;;
-            6)
-                read -r -p '本地端口: ' port
-                read -r -p '打开输入 on，关闭输入 off: ' answer
-                case "$answer" in on) dispatch enable "$port";; off) dispatch disable "$port";; *) error '请输入 on/off。';; esac ;;
-            7)
-                read -r -p '本地端口: ' port
-                read -r -p '1.仅重置周期额度  2.清空累计和周期统计: ' answer
-                case "$answer" in 1) dispatch reset-cycle "$port";; 2) dispatch reset "$port";; esac ;;
-            8) install_dependencies && install_app ;;
-            9)
-                read -r -p 'start/stop/boot-on/boot-off/logs/wan: ' answer
-                case "$answer" in
-                    start|stop|logs) dispatch "$answer" ;;
-                    boot-on) dispatch boot on ;;
-                    boot-off) dispatch boot off ;;
-                    wan) read -r -p 'WAN 防火墙区域名: ' answer; dispatch wan "$answer" ;;
-                esac ;;
-            10) read -r -p '清空全部转发和统计？输入 yes: ' answer; [[ "$answer" != yes ]] || operation change_locked clear ;;
-            11) confirm_uninstall; owned_installation || return 0 ;;
+            1) dispatch status ;;
+            2) openwrt_menu_action 3 ;;
+            3) openwrt_menu_action 10 ;;
+            4) openwrt_menu_unavailable ;;
             0) return 0 ;;
             *) error '选项无效。' ;;
         esac
     done
 }
+openwrt_traffic_menu() {
+    local choice
+    while true; do
+        operation show_status_locked || return 1
+        openwrt_menu_section '端口流量监控与限制 (Traffic Monitor)'
+        printf ' 1. 刷新统计\n\n 2. 设置流量限制\n\n 3. 设置端口限速\n\n 4. 端口管理\n\n 5. 重置流量统计数据\n\n 6. 设置 Telegram 通知\n\n 0. 返回上一页\n\n'
+        read -r -p '选项[0-6]: ' choice || return 0
+        case "$choice" in
+            1) watch_status ;;
+            2|3) openwrt_menu_action 5 ;;
+            4) openwrt_menu_action 6 ;;
+            5) openwrt_menu_action 7 ;;
+            6) openwrt_menu_unavailable ;;
+            0) return 0 ;;
+            *) error '选项无效。' ;;
+        esac
+    done
+}
+openwrt_script_menu() {
+    local choice status
+    while true; do
+        openwrt_menu_section '脚本管理'
+        printf ' 1. 更新脚本\n\n 2. 卸载脚本\n\n 3. 服务管理\n\n 0. 返回\n\n'
+        read -r -p '请输入选项 [0-3]: ' choice || return 0
+        case "$choice" in
+            1) openwrt_menu_unavailable ;;
+            2)
+                status=0
+                openwrt_menu_action 11 || status=$?
+                [[ "$status" != 10 ]] || return 10 ;;
+            3) openwrt_menu_action 9 ;;
+            0) return 0 ;;
+            *) error '选项无效。' ;;
+        esac
+    done
+}
+interactive_menu() {
+    local choice status
+    local green=$'\033[0;32m' yellow=$'\033[0;33m' red=$'\033[0;31m' plain=$'\033[0m' running
+    while true; do
+        running="${red}stopped${plain}"
+        if service_running; then running="${green}running${plain}"; fi
+        printf '\n%s========= 转发脚本 Script v%s By Shinyuz =========%s\n\n' "$green" "$VERSION" "$plain"
+        printf ' realm: %s\n\n' "$running"
+        printf ' iptables: %s不支持%s\n\n' "$red" "$plain"
+        printf '%s===================================================%s\n\n' "$green" "$plain"
+        printf '%s ---- realm 管理 ------%s\n\n' "$yellow" "$plain"
+        printf ' 1. 添加 realm 转发规则\n\n'
+        printf ' 2. 修改 realm 规则\n\n'
+        printf ' 3. 管理 realm 规则\n\n'
+        printf ' 4. 安装/更新 realm\n\n'
+        printf '%s ---- iptables 管理 ----%s\n\n' "$yellow" "$plain"
+        printf ' 5. 添加 iptables 转发规则\n\n'
+        printf ' 6. 管理 iptables 规则\n\n'
+        printf ' 7. 安装/更新 iptables\n\n'
+        printf '%s\n\n' '------------------------------'
+        printf ' 8. 端口流量使用情况\n\n'
+        printf ' 9. 脚本管理\n\n'
+        printf ' 0. 退出脚本\n\n'
+        read -r -p '请输入选项 [0-9]: ' choice || return 0
+        case "$choice" in
+            1|2) openwrt_menu_action "$choice" ;;
+            3) openwrt_rules_menu ;;
+            4) openwrt_menu_action 8 ;;
+            5|6|7) openwrt_menu_unavailable ;;
+            8) openwrt_traffic_menu ;;
+            9)
+                status=0
+                openwrt_script_menu || status=$?
+                [[ "$status" != 10 ]] || return 0 ;;
+            0) return 0 ;;
+            *) error '选项无效。' ;;
+        esac
+    done
+}
+openwrt_menu_action() {
+    local choice=$1 port host remote_port proto remark old new_port q day rate answer entry
+    case "$choice" in
+        1)
+            read -r -p '本地端口: ' port
+            read -r -p '目标 IP/域名: ' host
+            read -r -p '目标端口: ' remote_port
+            read -r -p '协议 both/tcp/udp [both]: ' proto
+            read -r -p '备注: ' remark
+            dispatch add "$port" "$host" "$remote_port" "${proto:-both}" "$remark" ;;
+        2)
+            operation show_status_locked
+            read -r -p '修改哪个本地端口: ' old
+            entry=$(jq -c --arg p "$old" '.rules[]|select((.port|tostring)==$p)' "$STATE")
+            [[ -n "$entry" ]] || { error '端口不存在。'; return 1; }
+            read -r -p "新本地端口 [$old]: " new_port
+            read -r -p "目标主机 [$(jq -r '.host' <<< "$entry")]: " host
+            read -r -p "目标端口 [$(jq -r '.remote_port' <<< "$entry")]: " remote_port
+            read -r -p "协议 [$(jq -r '.proto' <<< "$entry")]: " proto
+            read -r -p "备注 [$(jq -r '.remark' <<< "$entry")]: " remark
+            dispatch edit "$old" "${new_port:-$old}" "${host:-$(jq -r '.host' <<< "$entry")}" \
+                "${remote_port:-$(jq -r '.remote_port' <<< "$entry")}" "${proto:-$(jq -r '.proto' <<< "$entry")}" "${remark:-$(jq -r '.remark' <<< "$entry")}" ;;
+        3) read -r -p '删除哪个端口: ' port; dispatch delete "$port" ;;
+        4) watch_status ;;
+        5)
+            read -r -p '本地端口: ' port
+            entry=$(jq -c --arg p "$port" '.rules[]|select((.port|tostring)==$p)' "$STATE")
+            [[ -n "$entry" ]] || { error '端口不存在。'; return 1; }
+            read -r -p "配额 GiB，0不限 [$(jq -r '.quota_gib' <<< "$entry")]: " q
+            read -r -p "每月重置日，0关闭 [$(jq -r '.reset_day' <<< "$entry")]: " day
+            printf '限速使用 nft 丢弃超额包，不修改 SQM/tc。\n'
+            read -r -p "限速 Mbps，0不限 [$(jq -r '.rate_mbps' <<< "$entry")]: " rate
+            dispatch policy "$port" "${q:-$(jq -r '.quota_gib' <<< "$entry")}" \
+                "${day:-$(jq -r '.reset_day' <<< "$entry")}" "${rate:-$(jq -r '.rate_mbps' <<< "$entry")}" ;;
+        6)
+            read -r -p '本地端口: ' port
+            read -r -p '打开输入 on，关闭输入 off: ' answer
+            case "$answer" in on) dispatch enable "$port";; off) dispatch disable "$port";; *) error '请输入 on/off。';; esac ;;
+        7)
+            read -r -p '本地端口: ' port
+            read -r -p '1.仅重置周期额度  2.清空累计和周期统计: ' answer
+            case "$answer" in 1) dispatch reset-cycle "$port";; 2) dispatch reset "$port";; esac ;;
+        8) install_dependencies && install_app ;;
+        9)
+            read -r -p 'start/stop/boot-on/boot-off/logs/wan: ' answer
+            case "$answer" in
+                start|stop|logs) dispatch "$answer" ;;
+                boot-on) dispatch boot on ;;
+                boot-off) dispatch boot off ;;
+                wan) read -r -p 'WAN 防火墙区域名: ' answer; dispatch wan "$answer" ;;
+            esac ;;
+        10) read -r -p '清空全部转发和统计？输入 yes: ' answer; [[ "$answer" != yes ]] || operation change_locked clear ;;
+        11) confirm_uninstall || return 1; owned_installation || return 10 ;;
+        0) return 0 ;;
+        *) error '选项无效。' ;;
+    esac
+}
+
 dispatch() {
     local action=${1:-menu} port new_port remote_port q day rate host
     case "$action" in
