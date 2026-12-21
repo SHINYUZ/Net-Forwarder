@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ====================================================
-#  转发脚本 Script v1.7.4 By Shinyuz
+#  转发脚本 Script v1.7.6 By Shinyuz
 #  快捷键: zf
 #  更新内容: 单文件系统分流 + 安装兼容检查 + 保留累计流量
 # ====================================================
@@ -42,9 +42,26 @@ SERVICE=/etc/init.d/realms
 SHORTCUT=/usr/bin/zf
 STATS="$RUN_DIR/traffic.json"
 SAVED_STATS="$CONF_DIR/traffic.json"
-VERSION=1.7.4
+VERSION=1.7.6
+TIMEOUT_BIN=""
 
 error() { printf '错误：%s\n' "$*" >&2; }
+wait_lock() {
+    local max_wait=$1 descriptor=$2 attempt message status
+    # BusyBox flock 没有 -w；只用其支持的 -n 重试，不替换系统 flock。
+    [[ "$max_wait" =~ ^[0-9]{1,5}$ && "$descriptor" =~ ^[0-9]{1,4}$ ]] || return 2
+    max_wait=$((10#$max_wait))
+    for ((attempt=0; attempt<=max_wait; attempt++)); do
+        if message=$(flock -n "$descriptor" 2>&1); then return 0; else status=$?; fi
+        # 忙锁返回 1 且无错误输出；参数/文件描述符等错误立即报告，不误称锁被占用。
+        if [[ "$status" != 1 || -n "$message" ]]; then
+            [[ -z "$message" ]] || printf '%s\n' "$message" >&2
+            return 2
+        fi
+        if ((attempt==max_wait)); then error '等待锁超时，请稍后重试。'; return 1; fi
+        sleep 1 || return 2
+    done
+}
 atomic_copy() {
     local source=$1 destination=$2 temporary
     temporary=$(mktemp "${destination}.new.XXXXXX") || return 1
@@ -62,16 +79,36 @@ require_openwrt() {
         *) error '当前仅支持 x86_64 和 aarch64。'; return 1 ;;
     esac
 }
+timeout_compatible() {
+    local candidate=$1 status
+    "$candidate" -k 1 2 "$BASH" -c 'exit 0' >/dev/null 2>&1 || return 1
+    if "$candidate" -k 1 2 "$BASH" -c 'exit 23' >/dev/null 2>&1; then return 1; else status=$?; fi
+    [[ "$status" == 23 ]] || return 1
+    # BusyBox 的 timeout 不保证返回 GNU 的 124，不能用于下面的配置启动探测。
+    if "$candidate" -k 1 1 "$BASH" -c 'exec sleep 5' >/dev/null 2>&1; then return 1; else status=$?; fi
+    [[ "$status" == 124 ]]
+}
+select_timeout() {
+    [[ -z "$TIMEOUT_BIN" || ! -x "$TIMEOUT_BIN" ]] || return 0
+    local candidate path_timeout
+    path_timeout=$(type -P timeout) || path_timeout=""
+    # OpenWrt alternatives 的真实路径优先，避免 PATH 前面的 BusyBox 别名遮蔽它。
+    for candidate in /usr/libexec/timeout-coreutils "$path_timeout"; do
+        [[ -n "$candidate" && -x "$candidate" ]] || continue
+        if timeout_compatible "$candidate"; then TIMEOUT_BIN=$candidate; return 0; fi
+    done
+    return 1
+}
 install_dependencies() {
     local tool package
     local -a packages=()
-    for tool in curl jq flock ss timeout; do
+    for tool in curl jq flock ss; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             package=$tool
-            [[ "$tool" != timeout ]] || package=coreutils-timeout
             packages+=("$package")
         fi
     done
+    select_timeout || packages+=(coreutils-timeout)
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || packages+=(ca-bundle)
     if (( ${#packages[@]} )); then
         if command -v opkg >/dev/null 2>&1; then
@@ -83,9 +120,14 @@ install_dependencies() {
             return 1
         fi
     fi
-    for tool in fw4 uci ubus nft jq curl tar timeout flock ss; do
+    for tool in fw4 uci ubus nft jq curl flock ss awk cat chmod cmp cp cut date grep head ln logread mkdir mktemp mv readlink rm sed sleep sort tail tar uname; do
         command -v "$tool" >/dev/null 2>&1 || { error "缺少 $tool。"; return 1; }
     done
+    select_timeout || { error 'coreutils-timeout 的参数或超时退出码不兼容。'; return 1; }
+    ss -H -lntup >/dev/null 2>&1 || { error '无法检查本机监听端口。'; return 1; }
+    jq -en '"123"|test("^[0-9]+$")' >/dev/null 2>&1 || { error 'jq 缺少所需的 JSON/正则支持。'; return 1; }
+    curl --version | grep -Ei '^Protocols:.*[[:space:]]https([[:space:]]|$)' >/dev/null || { error 'curl 不支持 HTTPS。'; return 1; }
+    uci -q -X show firewall >/dev/null || { error '无法读取防火墙配置。'; return 1; }
     nft -j list tables >/dev/null 2>&1 || { error '需要可用的 nftables JSON 接口及 NET_ADMIN 权限。'; return 1; }
     ubus call service list >/dev/null 2>&1 || { error 'procd/ubus 不可用。'; return 1; }
 }
@@ -93,8 +135,14 @@ owned_installation() {
     [[ -f "$CONF_DIR/owner" && ! -L "$CONF_DIR" && ! -L "$HOME_DIR" && ! -L "$RUN_DIR" ]] \
         && [[ "$(cat "$CONF_DIR/owner")" == "$OWNER" ]]
 }
+installation_ready() {
+    owned_installation && [[ -x "$BINARY" && -x "$PANEL" && -x "$SERVICE" ]] \
+        && grep -Fxq "# $OWNER" "$SERVICE" \
+        && validate_state "$STATE" \
+        && jq -e '.endpoints|type=="array"' "$CONFIG" >/dev/null 2>&1
+}
 claim_namespace() {
-    local desired_zone=${1:-wan} path
+    local desired_zone=${1:-wan} path sections
     [[ "$desired_zone" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || { error '区域名不合法。'; return 1; }
     if owned_installation; then
         if [[ -n "${1:-}" && "$(jq -r '.wan_zone' "$STATE")" != "$desired_zone" ]]; then
@@ -117,7 +165,8 @@ claim_namespace() {
         error "procd 服务名 $APP 已被占用，拒绝接管。"
         return 1
     fi
-    if uci -q -X show firewall | grep -Eq "^firewall\.${PREFIX}[0-9]+="; then
+    sections=$(uci -q -X show firewall) || { error '无法读取防火墙配置。'; return 1; }
+    if grep -E "^firewall\.${PREFIX}[0-9]+=" <<< "$sections" >/dev/null; then
         error '发现没有归属标记的 realms 防火墙 section，拒绝接管。'
         return 1
     fi
@@ -144,9 +193,14 @@ validate_state() {
             (.rate_mbps|type=="number" and floor==. and .>=0 and .<=100000))
     ' "$1" >/dev/null || { error '规则数据不合法。'; return 1; }
 }
+ipv6_available() {
+    local path=${1:-/proc/net/if_inet6} address rest
+    # procfs 的 st_size 通常为 0，必须实际读取，不能用 -s 判断 IPv6。
+    [[ -r "$path" ]] && read -r address rest < "$path" && [[ "$address" =~ ^[[:xdigit:]]{32}$ ]]
+}
 render_config() {
     local state_file=$1 output=$2 listen_ip='[::]'
-    [[ -s /proc/net/if_inet6 ]] || listen_ip=0.0.0.0
+    ipv6_available || listen_ip=0.0.0.0
     jq --arg bind "$listen_ip" '{
         log:{level:"warn",output:"stderr"},
         network:{use_udp:true,tcp_timeout:300,udp_timeout:30},
@@ -157,12 +211,13 @@ render_config() {
         }]
     }' "$state_file" > "$output"
 }
-run_version() { timeout -k 2 10 "$1" --version; }
+run_version() { select_timeout && "$TIMEOUT_BIN" -k 2 10 "$1" --version; }
 probe_config() {
     local binary=$1 config=$2 directory=$3 status
     jq 'if (.endpoints|length)==0 then .endpoints=[{listen:"127.0.0.1:0",remote:"127.0.0.1:9",network:{use_udp:true}}]
         else .endpoints |= map(.listen="127.0.0.1:0") end' "$config" > "$directory/probe.json" || return 1
-    if env -u REALM_CONF timeout -k 2 3 "$binary" -c "$directory/probe.json" > "$directory/probe.log" 2>&1; then
+    select_timeout || { error 'coreutils-timeout 的参数或超时退出码不兼容。'; return 1; }
+    if (unset REALM_CONF; "$TIMEOUT_BIN" -k 2 3 "$binary" -c "$directory/probe.json") > "$directory/probe.log" 2>&1; then
         status=0
     else status=$?; fi
     [[ "$status" == 124 ]]
@@ -193,7 +248,7 @@ download_candidate() {
     for url in "$raw" "https://gh-proxy.com/$raw" "https://ghproxy.net/$raw"; do
         rm -f "$directory/download.tar.gz" "$directory/candidate"
         curl -fsSL --connect-timeout 10 --max-time 90 "$url" -o "$directory/download.tar.gz" || continue
-        member=$(tar -tzf "$directory/download.tar.gz" 2>/dev/null | awk '$0=="realm" || $0=="./realm" {print; exit}')
+        member=$(tar -tzf "$directory/download.tar.gz" 2>/dev/null | awk '!found && ($0=="realm" || $0=="./realm") {print; found=1}') || continue
         [[ -n "$member" ]] || continue
         if tar -xOzf "$directory/download.tar.gz" "$member" > "$directory/candidate" \
             && [[ -s "$directory/candidate" ]] && chmod 755 "$directory/candidate"; then return 0; fi
@@ -252,11 +307,11 @@ restart_service() {
     # 操作锁(8)始终持有；释放采样锁(9)，允许新守护进程完成启动。
     flock -u 9 || return 1
     "$SERVICE" restart && wait_service || status=1
-    flock -w 20 9 || return 1
+    wait_lock 20 9 || return 1
     return "$status"
 }
 write_service() {
-    cat > "$SERVICE" <<EOF
+    cat > "$SERVICE" <<EOF || return 1
 #!/bin/sh /etc/rc.common
 # $OWNER
 START=95
@@ -278,17 +333,18 @@ operation() (
     require_owned || return 1
     mkdir -p "$RUN_DIR" || return 1
     exec 8>"$RUN_DIR/operation.lock" || return 1
-    flock -w 20 8 || { error '另一个操作正在进行。'; return 1; }
+    wait_lock 20 8 || return $?
     exec 9>"$RUN_DIR/state.lock" || return 1
-    flock -w 20 9 || return 1
+    wait_lock 20 9 || return 1
     "$@"
 )
 
 zone_exists() {
-    local wanted=$1 section
+    local wanted=$1 section sections
+    sections=$(uci -q -X show firewall | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p') || return 1
     while read -r section; do
         [[ "$(uci -q get "firewall.$section.name")" != "$wanted" ]] || return 0
-    done < <(uci -q -X show firewall | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p')
+    done <<< "$sections"
     error "未找到防火墙区域: $wanted"
     return 1
 }
@@ -317,8 +373,10 @@ protocols_overlap() {
     return 1
 }
 assert_no_redirect() {
-    local port=$1 proto=$2 zone=$3 section source enabled protocols ports
+    local port=$1 proto=$2 zone=$3 section source enabled protocols ports sections
+    sections=$(uci -q -X show firewall | sed -n 's/^firewall\.\([^.=]*\)=redirect$/\1/p') || return 1
     while read -r section; do
+        [[ -n "$section" ]] || continue
         source=$(uci -q get "firewall.$section.src")
         [[ "$source" == "$zone" || "$source" == '*' ]] || continue
         enabled=$(uci -q get "firewall.$section.enabled")
@@ -330,7 +388,8 @@ assert_no_redirect() {
             error "端口 $port 与已有 WAN 端口转发冲突: $(uci -q get "firewall.$section.name") ($section)，请换一个本地端口。"
             return 1
         fi
-    done < <(uci -q -X show firewall | sed -n 's/^firewall\.\([^.=]*\)=redirect$/\1/p')
+    done <<< "$sections"
+    return 0
 }
 assert_port_available() {
     local port=$1 proto=$2 sockets line netid address own_pid="" found_pid candidate_pid
@@ -368,14 +427,20 @@ rollback_firewall() {
     fi
     atomic_copy "$directory/firewall.before" /etc/config/firewall && fw4 reload
 }
+assert_firewall_committed() {
+    local changes
+    changes=$(uci -q changes firewall) || { error '无法读取防火墙配置。'; return 1; }
+    [[ -z "$changes" ]] || { error '防火墙存在尚未提交的更改，请先在 LuCI 保存/应用或撤销。'; return 1; }
+}
 sync_firewall() {
-    local state_file=$1 directory=$2 section port proto zone existing expected
+    local state_file=$1 directory=$2 section port proto zone existing expected sections
     local -a uc
-    [[ -z "$(uci -q changes firewall)" ]] || { error '防火墙存在尚未提交的更改，请先在 LuCI 保存/应用或撤销。'; return 1; }
+    assert_firewall_committed || return 1
     mkdir -p "$directory/uci-config" "$directory/uci-delta" || return 1
     cp -p /etc/config/firewall "$directory/firewall.before" || return 1
     cp -p /etc/config/firewall "$directory/uci-config/firewall" || return 1
     uc=(uci -c "$directory/uci-config" -t "$directory/uci-delta")
+    sections=$("${uc[@]}" -q -X show firewall | sed -n 's/^firewall\.\([^.=]*\)=.*$/\1/p' | sort -u) || return 1
     while read -r section; do
         if [[ "$section" =~ ^${PREFIX}([0-9]+)$ ]]; then
             port=${BASH_REMATCH[1]}
@@ -386,7 +451,7 @@ sync_firewall() {
                 "${uc[@]}" -q delete "firewall.$section" || return 1
             fi
         fi
-    done < <("${uc[@]}" -q -X show firewall | sed -n 's/^firewall\.\([^.=]*\)=.*$/\1/p' | sort -u)
+    done <<< "$sections"
     zone=$(jq -r '.wan_zone' "$state_file") || return 1
     while read -r port proto; do
         section="${PREFIX}${port}"
@@ -430,7 +495,7 @@ ensure_nft_table() {
     fi
     epoch=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || epoch="$$-$(date +%s)"
     temporary=$(mktemp "$RUN_DIR/base.XXXXXX") || return 1
-    cat > "$temporary" <<EOF
+    cat > "$temporary" <<EOF || { rm -f "$temporary"; return 1; }
 add table inet $TABLE { comment "$OWNER:$epoch"; }
 add set inet $TABLE blocked_tcp { type inet_service; }
 add set inet $TABLE blocked_udp { type inet_service; }
@@ -532,14 +597,21 @@ period_keys() {
     done
     printf '}\n'
 }
+calendar_date() {
+    local current
+    current=$(date '+%Y %m %d') && [[ "$current" =~ ^[0-9]{4}\ (0[1-9]|1[0-2])\ (0[1-9]|[12][0-9]|3[01])$ ]] \
+        || { error '无法读取系统日期。'; return 1; }
+    printf '%s\n' "$current"
+}
 stats_tick() {
-    local raw next result year month day keys reset
+    local raw next result year month day keys reset today
+    today=$(calendar_date) || return 1
     load_stats || return 1
     raw=$(mktemp "$RUN_DIR/raw.XXXXXX") || return 1
     next=$(mktemp "$RUN_DIR/traffic.next.XXXXXX") || { rm -f "$raw"; return 1; }
     result=$(mktemp "$RUN_DIR/result.XXXXXX") || { rm -f "$raw" "$next"; return 1; }
     if ! nft -j list table inet "$TABLE" > "$raw"; then rm -f "$raw" "$next" "$result"; return 1; fi
-    read -r year month day < <(date '+%Y %m %d')
+    read -r year month day <<< "$today"
     keys=$(period_keys "$((10#$year))" "$((10#$month))" "$((10#$day))") || return 1
     if ! jq --slurpfile rules "$STATE" --slurpfile raw "$raw" --argjson keys "$keys" --arg owner "$OWNER:" --arg table "$TABLE" '
         . as $old |
@@ -606,9 +678,9 @@ stop_owned_child() {
     local pid=$1 parent=$2 attempt
     [[ -n "$pid" && "$(process_parent "$pid")" == "$parent" ]] || return 0
     kill "$pid" 2>/dev/null || true
-    for ((attempt=0; attempt<30; attempt++)); do
+    for ((attempt=0; attempt<3; attempt++)); do
         kill -0 "$pid" 2>/dev/null || break
-        sleep 0.1
+        sleep 1
     done
     if [[ "$(process_parent "$pid")" == "$parent" ]]; then kill -KILL "$pid" 2>/dev/null || true; fi
     wait "$pid" 2>/dev/null || true
@@ -617,7 +689,7 @@ daemon_loop() {
     require_owned || return 1
     mkdir -p "$RUN_DIR" || return 1
     exec 9>"$RUN_DIR/state.lock" || return 1
-    flock -w 30 9 || return 1
+    wait_lock 30 9 || return 1
     if ! prepare_runtime; then return 1; fi
     flock -u 9 || return 1
     local child="" timer="" elapsed=0 status=0 daemon_pid=$BASHPID
@@ -631,7 +703,7 @@ daemon_loop() {
     trap daemon_cleanup EXIT
     trap 'exit 0' INT TERM HUP
     if jq -e '.rules|length>0' "$STATE" >/dev/null; then
-        env -u REALM_CONF "$BINARY" -c "$CONFIG" 8>&- 9>&- &
+        (unset REALM_CONF; exec "$BINARY" -c "$CONFIG") 8>&- 9>&- &
         child=$!
         printf '%s\n' "$child" > "$RUN_DIR/realm.pid"
     fi
@@ -686,7 +758,7 @@ install_locked() (
         if ((status!=0 && changed)); then
             flock -u 9 || true
             "$SERVICE" stop >/dev/null 2>&1 || true
-            flock -w 20 9 || restore_ok=0
+            wait_lock 20 9 || restore_ok=0
             rollback_firewall "$directory" || restore_ok=0
             for index in "${!install_files[@]}"; do
                 file=${install_files[$index]}
@@ -720,7 +792,7 @@ install_locked() (
     trap install_cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    [[ -z "$(uci -q changes firewall)" ]] || { error '请先处理 LuCI 尚未提交的防火墙更改。'; return 1; }
+    assert_firewall_committed || return 1
     validate_state "$STATE" && validate_ports "$STATE" || return 1
     render_config "$STATE" "$directory/realm.json" || return 1
     # 下载/验证可能持续较久，只保留操作锁，不阻塞后台采样和配额监控。
@@ -745,7 +817,7 @@ install_locked() (
         break
     done
     [[ -n "$selected" ]] || { error '没有候选通过运行/配置检查，保留原安装。'; return 1; }
-    flock -w 30 9 || return 1
+    wait_lock 30 9 || return 1
     validate_ports "$STATE" || return 1
     changed=1
     atomic_copy "$directory/candidate" "$BINARY" && chmod 755 "$BINARY" \
@@ -763,13 +835,13 @@ install_locked() (
 apply_state() (
     local candidate=$1 directory=$2 was_running=0 changed=0 nft_applied=0 needs_restart=0 restore_ok=1
     service_running && was_running=1
-    [[ -z "$(uci -q changes firewall)" ]] || { error '请先处理 LuCI 尚未提交的防火墙更改。'; return 1; }
+    assert_firewall_committed || return 1
     validate_state "$candidate" && validate_ports "$candidate" || return 1
     render_config "$candidate" "$directory/new.realm.json" || return 1
     flock -u 9 || return 1
     local probe_status=0
     probe_config "$BINARY" "$directory/new.realm.json" "$directory" || probe_status=1
-    flock -w 30 9 || return 1
+    wait_lock 30 9 || return 1
     ((probe_status==0)) || { cat "$directory/probe.log" >&2; return 1; }
     if ! nft_table_owned; then prepare_runtime || return 1; fi
     stats_tick && checkpoint_stats || return 1
@@ -845,11 +917,12 @@ change_locked() {
     return 1
 }
 reset_locked() {
-    local port=$1 mode=$2 temporary year month day keys reset_day key
+    local port=$1 mode=$2 temporary year month day keys reset_day key today
     jq -e --argjson p "$port" 'any(.rules[];.port==$p)' "$STATE" >/dev/null || { error '端口不存在。'; return 1; }
     if nft_table_owned; then stats_tick || return 1; else prepare_runtime || return 1; fi
     reset_day=$(jq -r --argjson p "$port" '.rules[]|select(.port==$p)|.reset_day' "$STATE") || return 1
-    read -r year month day < <(date '+%Y %m %d')
+    today=$(calendar_date) || return 1
+    read -r year month day <<< "$today"
     keys=$(period_keys "$((10#$year))" "$((10#$month))" "$((10#$day))") || return 1
     key=$(jq -r --arg day "$reset_day" '.[$day]' <<< "$keys") || return 1
     temporary=$(mktemp "$RUN_DIR/reset.XXXXXX") || return 1
@@ -866,7 +939,7 @@ control_locked() {
             if nft_table_owned; then stats_tick && checkpoint_stats || return 1; fi
             flock -u 9 || return 1
             "$SERVICE" stop || status=1
-            flock -w 20 9 || return 1
+            wait_lock 20 9 || return 1
             return "$status" ;;
     esac
 }
@@ -1060,7 +1133,7 @@ dispatch() {
         wan) [[ $# == 2 ]] && operation change_locked wan "$2" ;;
         start|stop) operation control_locked "$action" ;;
         boot) case "${2:-}" in on) operation "$SERVICE" enable;; off) operation "$SERVICE" disable;; *) return 1;; esac ;;
-        logs) logread -e "$APP" | tail -n 80 ;;
+        logs) logread | awk -v app="$APP" 'index($0,app)' | tail -n 80 ;;
         uninstall) confirm_uninstall ;;
         help|-h|--help) help_text ;;
         *) help_text; return 1 ;;
@@ -1074,7 +1147,7 @@ main() {
         daemon) daemon_loop ;;
         help|-h|--help) help_text ;;
         menu)
-            if ! owned_installation; then install_dependencies && install_app || return 1; fi
+            if ! installation_ready; then install_dependencies && install_app || return 1; fi
             dispatch menu ;;
         *) require_owned && dispatch "$@" ;;
     esac
@@ -3513,7 +3586,7 @@ manage_script_menu() {
 show_menu() {
     check_status
     echo ""
-    echo -e "${GREEN}========= 转发脚本 Script v1.7.4 By Shinyuz =========${PLAIN}"
+    echo -e "${GREEN}========= 转发脚本 Script v1.7.6 By Shinyuz =========${PLAIN}"
     echo ""
     echo -e " realm: ${realm_status}"
     echo ""
