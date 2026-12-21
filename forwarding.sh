@@ -1109,7 +1109,7 @@ interactive_menu() {
         if service_running; then running="${green}running${plain}"; fi
         printf '\n%s========= 转发脚本 Script v%s By Shinyuz =========%s\n\n' "$green" "$VERSION" "$plain"
         printf ' realm: %s\n\n' "$running"
-        printf ' iptables: %s不支持%s\n\n' "$red" "$plain"
+        printf ' iptables: \033[0;37m不支持\033[0m\n\n'
         printf '%s===================================================%s\n\n' "$green" "$plain"
         printf '%s ---- realm 管理 ------%s\n\n' "$yellow" "$plain"
         printf ' 1. 添加 realm 转发规则\n\n'
